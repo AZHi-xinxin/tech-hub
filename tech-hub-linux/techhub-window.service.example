@@ -1,0 +1,15 @@
+[Unit]
+Description=TechHub Linux Desktop Window
+After=graphical-session.target
+
+[Service]
+Type=simple
+Environment=TECH_HUB_URL=http://127.0.0.1:8791
+# Optional dedicated HTTP proxy (e.g. userspace Tailscale proxy):
+# Environment=TECH_HUB_PROXY=127.0.0.1:10550
+Environment=TECH_HUB_TOKEN_FILE=%h/.tech-hub/secrets/human.token
+ExecStart=/usr/bin/python3 /path/to/tech-hub/tech-hub-linux/techhub.py
+Restart=no
+
+[Install]
+WantedBy=graphical-session.target

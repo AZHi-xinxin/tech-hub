@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""tech-hub v0.1.1 — 多 AI 协作总线与任务账本（契约冻结版实现）
+"""tech-hub v0.2.0 — 多 AI 协作总线与任务账本
 
 部署: 任意常驻机器, 端口由 TECH_HUB_PORT 指定(默认 8791), SQLite(WAL) 持久化
 运行: cron 看门狗 source credentials.env 后启动 hub.py
-凭证: 环境变量 HUMAN_TOKEN/CLAUDE_TOKEN/CODEX_TOKEN/DSH_TOKEN/RIKKA_TOKEN,
-      只存 credentials.env(600), 日志/事件不落 Authorization 头与明文凭证。
+凭证: 环境变量 HUMAN_TOKEN/CLAUDE_TOKEN/CODEX_TOKEN/DSH_TOKEN/RIKKA_TOKEN 等
+      （与 TECH_HUB_IDENTITIES 对应）, 只存 credentials.env(600),
+      日志/事件不落 Authorization 头与明文凭证。
 """
 import json
 import os
@@ -26,20 +27,84 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("TECH_HUB_DB", os.path.join(BASE_DIR, "techhub.db"))
 PORT = int(os.environ.get("TECH_HUB_PORT", "8791"))
 ATTACH_DIR = os.environ.get("TECH_HUB_ATTACH_DIR", os.path.join(BASE_DIR, "data", "attachments"))
-MAX_IMAGE_BYTES = 10 * 1024 * 1024
-MAX_FILE_BYTES = 30 * 1024 * 1024
+MAX_IMAGE_BYTES = int(os.environ.get("TECH_HUB_MAX_IMAGE_BYTES", str(10 * 1024 * 1024)))
+MAX_FILE_BYTES = int(os.environ.get("TECH_HUB_MAX_FILE_BYTES", str(150 * 1024 * 1024)))
 os.makedirs(ATTACH_DIR, exist_ok=True)
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 
 LEASE_MIN = 10                      # 租约默认 10 分钟
 APPROVAL_WINDOW_MIN = 30            # 审批一次批准 30 分钟有效
 IDEM_TTL_H = 24                     # 幂等键 24 小时
 SWEEP_INTERVAL_S = 30               # 后台清扫周期
-IDENTITIES = tuple(x.strip() for x in (os.environ.get("TECH_HUB_IDENTITIES") or "human,claude,codex,dsh,rikka").split(","))
-WORKER_IDENTITIES = tuple(x.strip() for x in (os.environ.get("TECH_HUB_WORKER_IDENTITIES") or "claude,codex,dsh").split(","))
+IDENTITIES = tuple(x.strip() for x in (os.environ.get("TECH_HUB_IDENTITIES") or "human,claude,codex,dsh,rikka").split(",") if x.strip())
+WORKER_IDENTITIES = tuple(x.strip() for x in (os.environ.get("TECH_HUB_WORKER_IDENTITIES") or "claude,codex,dsh").split(",") if x.strip())
 WORKERS = {"codex-worker-1": "codex", "dsh-worker-1": "dsh", "claude-worker-1": "claude"}
 SYSTEM_IDENTITY = os.environ.get("TECH_HUB_SYSTEM_IDENTITY", "claude")
 STOP_PHRASE = os.environ.get("TECH_HUB_STOP_PHRASE", "本次任务已结束")
+SENTINEL_SOURCES = tuple(
+    x.strip() for x in (os.environ.get("TECH_HUB_SENTINEL_SOURCES") or "human,rikka").split(",") if x.strip()
+) or ("human",)
+MAX_TO_TARGETS = max(8, len(IDENTITIES))
+
+_DEFAULT_PEOPLE = {
+    "human": {"label": "Human", "avatar": "H"},
+    "rikka": {"label": "Rikka", "avatar": "R"},
+    "orbis": {"label": "Orbis", "avatar": "O"},
+    "claude": {"label": "Claude", "avatar": "C"},
+    "codex": {"label": "Codex", "avatar": "G"},
+    "dsh": {"label": "DSH", "avatar": "D"},
+    "agy": {"label": "AGY", "avatar": "A"},
+    "gemini": {"label": "Gemini", "avatar": "M"},
+    "grok": {"label": "Grok", "avatar": "K"},
+}
+
+
+def _parse_ui_people() -> dict:
+    """Build UI display labels/avatars from IDENTITIES + optional TECH_HUB_LABELS.
+
+    TECH_HUB_LABELS format: `id=DisplayName,id2=DisplayName:A`
+    """
+    people = {}
+    for ident in IDENTITIES:
+        base = _DEFAULT_PEOPLE.get(ident.lower())
+        if base:
+            people[ident] = dict(base)
+        else:
+            people[ident] = {"label": ident, "avatar": ident[0].upper()}
+    raw = (os.environ.get("TECH_HUB_LABELS") or "").strip()
+    if raw:
+        for item in raw.split(","):
+            item = item.strip()
+            if not item or "=" not in item:
+                continue
+            ident, spec = item.split("=", 1)
+            ident = ident.strip()
+            spec = spec.strip()
+            if not ident or not spec:
+                continue
+            if ":" in spec:
+                label, avatar = spec.rsplit(":", 1)
+                label = label.strip() or ident
+                avatar = (avatar.strip() or label[0])[:2]
+            else:
+                label = spec
+                avatar = label[0]
+            people[ident] = {"label": label, "avatar": avatar}
+    return people
+
+
+UI_PEOPLE = _parse_ui_people()
+
+
+def build_ui_config() -> dict:
+    return {
+        "version": VERSION,
+        "identities": list(IDENTITIES),
+        "people": UI_PEOPLE,
+        "at_targets": [i for i in IDENTITIES if i != "human"],
+        "max_file_bytes": MAX_FILE_BYTES,
+        "max_image_bytes": MAX_IMAGE_BYTES,
+    }
 TERMINAL = {"completed", "failed", "cancelled"}
 TRANSITIONS = {
     "queued": {"running", "cancelled"},
@@ -996,10 +1061,10 @@ def rooms(request: Request):
 
 
 @app.get("/rooms/{room}/messages")
-def room_messages(request: Request, room: str, after: int = 0, limit: int = 50, wait_seconds: int = 0, ignore_fold: int = 0, until: int = 0):
+def room_messages(request: Request, room: str, after: int = 0, limit: int = 50, wait_seconds: int = 0, ignore_fold: int = 0, until: int = 0, tail: int = 0):
     identity = get_identity(request)
-    if not (0 <= after <= 10 ** 12) or not (1 <= limit <= 100) or not (0 <= wait_seconds <= 30) or ignore_fold not in (0, 1) or not (0 <= until <= 10 ** 12) or (until > 0 and until < after):
-        return err("bad_request", "invalid after/limit/wait_seconds/ignore_fold", 400)
+    if not (0 <= after <= 10 ** 12) or not (1 <= limit <= 100) or not (0 <= wait_seconds <= 30) or ignore_fold not in (0, 1) or tail not in (0, 1) or not (0 <= until <= 10 ** 12) or (until > 0 and until < after):
+        return err("bad_request", "invalid after/limit/wait_seconds/ignore_fold/tail", 400)
     c = conn()
     exists = c.execute("SELECT 1 FROM rooms WHERE room=?", (room,)).fetchone()
     if not exists:
@@ -1013,8 +1078,17 @@ def room_messages(request: Request, room: str, after: int = 0, limit: int = 50, 
         after = fold["fold_after_seq"]
     deadline = time.monotonic() + wait_seconds
     events = []
+    has_older = False
     while True:
-        if until:
+        if tail and until:
+            rows = c.execute("SELECT * FROM events WHERE room=? AND kind='chat' AND seq>? AND seq<=? ORDER BY seq DESC LIMIT ?",
+                             (room, after, until, limit)).fetchall()
+            rows = list(reversed(rows))
+        elif tail:
+            rows = c.execute("SELECT * FROM events WHERE room=? AND kind='chat' AND seq>? ORDER BY seq DESC LIMIT ?",
+                             (room, after, limit)).fetchall()
+            rows = list(reversed(rows))
+        elif until:
             rows = c.execute("SELECT * FROM events WHERE room=? AND kind='chat' AND seq>? AND seq<=? ORDER BY seq LIMIT ?",
                              (room, after, until, limit)).fetchall()
         else:
@@ -1022,13 +1096,49 @@ def room_messages(request: Request, room: str, after: int = 0, limit: int = 50, 
                              (room, after, limit)).fetchall()
         if rows:
             events = [event_api(r) for r in rows]
+            if tail:
+                has_older = c.execute(
+                    "SELECT 1 FROM events WHERE room=? AND kind='chat' AND seq>? AND seq<? LIMIT 1",
+                    (room, after, rows[0]["seq"])
+                ).fetchone() is not None
             break
         if time.monotonic() >= deadline:
             break
         time.sleep(0.5)
     c.close()
     next_cursor = events[-1]["seq"] if events else after
-    return {"events": events, "next_cursor": next_cursor, "fold": fold}
+    return {"events": events, "next_cursor": next_cursor, "fold": fold, "has_older": has_older}
+
+
+@app.get("/rooms/{room}/search")
+def room_search(request: Request, room: str, q: str = "", before: int = 0, limit: int = 50):
+    """关键词检索: 匹配 chat 类消息的 payload 文本与发送者 identity。
+    按 seq 倒序取一页(before 为上一页最旧结果的 seq), 返回升序 results 供前端自上而下渲染。"""
+    get_identity(request)
+    q = (q or "").strip()
+    if not (1 <= len(q) <= 100):
+        return err("bad_request", "q must be 1..100 chars", 400)
+    if not (1 <= limit <= 100) or not (0 <= before <= 10 ** 12):
+        return err("bad_request", "invalid before/limit", 400)
+    c = conn()
+    exists = c.execute("SELECT 1 FROM rooms WHERE room=?", (room,)).fetchone()
+    if not exists:
+        c.close()
+        return err("not_found", "no such room", 404)
+    # 转义 LIKE 通配符, 关键词里的 %/_/\ 不被当通配符
+    pat = "%" + re.sub(r"([%_\\])", r"\\\1", q) + "%"
+    upper = before if before > 0 else 10 ** 12 + 1
+    rows = c.execute(
+        "SELECT * FROM events WHERE room=? AND kind='chat' AND seq<? "
+        "AND (payload LIKE ? ESCAPE '\\' OR from_ LIKE ? ESCAPE '\\') "
+        "ORDER BY seq DESC LIMIT ?",
+        (room, upper, pat, pat, limit + 1)).fetchall()
+    c.close()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    results = [event_api(r) for r in reversed(rows)]
+    next_before = rows[-1]["seq"] if rows else 0
+    return {"q": q, "results": results, "has_more": has_more, "next_before": next_before}
 
 
 @app.post("/rooms/{room}/messages")
@@ -1047,8 +1157,8 @@ def post_room_message(request: Request, room: str, body: dict):
     if to is not None:
         if isinstance(to, str):
             to = [to]
-        if not isinstance(to, list) or not (1 <= len(to) <= 5) or any(x not in IDENTITIES for x in to):
-            return err("bad_request", "to must be identity or array of identities (<=5)", 400)
+        if not isinstance(to, list) or not (1 <= len(to) <= MAX_TO_TARGETS) or any(x not in IDENTITIES for x in to):
+            return err("bad_request", "to must be identity or array of identities (<=%d)" % MAX_TO_TARGETS, 400)
         to = sorted(set(to))
     reply_to = body.get("reply_to")
     if not ROOM_RE.match(room):
@@ -1187,40 +1297,101 @@ async def room_attachment(request: Request, room: str, filename: str = "", text:
     filename = re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff()（） ]", "_", filename.strip())[:200] or "file"
     if not size_ok(text, MAX_SIZES["chat"]):
         return err("size_limit", "caption too long", 400)
-    data = await request.body()
-    if not data:
-        return err("bad_request", "empty body", 400)
     ctype = request.headers.get("Content-Type", "application/octet-stream").split(";")[0].strip().lower()
     kind = "image" if ctype.startswith("image/") else "file"
     limit = MAX_IMAGE_BYTES if kind == "image" else MAX_FILE_BYTES
-    if len(data) > limit:
-        return err("size_limit", "attachment exceeds %d bytes" % limit, 400)
+    declared_size = request.headers.get("Content-Length")
+    if declared_size is not None:
+        try:
+            declared_size = int(declared_size)
+        except ValueError:
+            return err("bad_request", "invalid content length", 400)
+        if declared_size < 0:
+            return err("bad_request", "invalid content length", 400)
+        if declared_size > limit:
+            return err("size_limit", "attachment exceeds %d bytes" % limit, 400)
+    # Stream directly to a temporary file while enforcing the cap on every chunk
+    # (including chunked requests and lying Content-Length headers), avoiding
+    # large in-memory buffers for uploads up to MAX_FILE_BYTES.
     aid = uuid.uuid4().hex
     ext = re.sub(r"[^A-Za-z0-9.]", "", os.path.splitext(filename)[1])[:16]
     stored = aid + ext
-    with open(os.path.join(ATTACH_DIR, stored), "wb") as f:
-        f.write(data)
-    c = conn()
-    if not c.execute("SELECT 1 FROM rooms WHERE room=?", (room,)).fetchone():
-        c.execute("INSERT OR IGNORE INTO rooms(room, description, created_at) VALUES(?, '', ?)", (room, utcnow()))
-    ev = create_event(c, kind="chat", from_=identity, room=room,
-                      payload={"text": text.strip() or filename,
-                               "attachment": {"id": aid, "filename": filename, "size": len(data),
-                                              "content_type": ctype, "kind": kind}})
-    c.execute("INSERT INTO attachments(id, room, event_seq, filename, stored_name, size, content_type, kind, uploader, created_at) "
-              "VALUES(?,?,?,?,?,?,?,?,?,?)",
-              (aid, room, ev["seq"], filename, stored, len(data), ctype, kind, identity, utcnow()))
-    c.commit()
-    c.close()
-    out = {"seq": ev["seq"], "attachment": {"id": aid, "filename": filename, "size": len(data),
-                                            "content_type": ctype, "kind": kind}}
+    tmp_path = os.path.join(ATTACH_DIR, stored + ".part")
+    final_path = os.path.join(ATTACH_DIR, stored)
+    total = 0
+    fh = None
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            if total + len(chunk) > limit:
+                return err("size_limit", "attachment exceeds %d bytes" % limit, 400)
+            if fh is None:
+                fh = open(tmp_path, "wb")
+            fh.write(chunk)
+            total += len(chunk)
+        if total == 0:
+            return err("bad_request", "empty body", 400)
+        fh.close()
+        fh = None
+        os.replace(tmp_path, final_path)
+    finally:
+        if fh is not None:
+            fh.close()
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    try:
+        c = conn()
+        try:
+            if not c.execute("SELECT 1 FROM rooms WHERE room=?", (room,)).fetchone():
+                c.execute("INSERT OR IGNORE INTO rooms(room, description, created_at) VALUES(?, '', ?)", (room, utcnow()))
+            ev = create_event(c, kind="chat", from_=identity, room=room,
+                              payload={"text": text.strip() or filename,
+                                       "attachment": {"id": aid, "filename": filename, "size": total,
+                                                      "content_type": ctype, "kind": kind}})
+            c.execute("INSERT INTO attachments(id, room, event_seq, filename, stored_name, size, content_type, kind, uploader, created_at) "
+                      "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                      (aid, room, ev["seq"], filename, stored, total, ctype, kind, identity, utcnow()))
+            c.commit()
+        finally:
+            c.close()
+    except Exception:
+        try:
+            os.unlink(final_path)
+        except OSError:
+            pass
+        raise
+    out = {"seq": ev["seq"], "attachment": {"id": aid, "filename": filename, "size": total,
+                                           "content_type": ctype, "kind": kind}}
     idem_end(identity, "/rooms/%s/attachments" % room, key, 200, out)
     return JSONResponse(status_code=200, content=out)
 
 
+_ATT_LOGIN_HTML = (
+    "<!doctype html><html lang='zh'><head><meta charset='utf-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>下载需登录</title></head>"
+    "<body style='font-family:system-ui,sans-serif;padding:48px 24px;text-align:center;background:#f8fafc'>"
+    "<div style='max-width:420px;margin:0 auto;background:#fff;border-radius:12px;padding:32px;box-shadow:0 2px 12px rgba(0,0,0,.08)'>"
+    "<div style='font-size:40px'>&#128274;</div>"
+    "<h2 style='margin:12px 0 6px;color:#1e293b'>下载需要先登录群聊</h2>"
+    "<p style='color:#64748b;font-size:14px'>请先打开群聊页面用人类 Token 登录，登录后回到消息里点文件即可下载。</p>"
+    "<a href='/ui' style='display:inline-block;margin-top:12px;padding:10px 24px;background:#2563eb;color:#fff;text-decoration:none;border-radius:8px'>去群聊登录</a>"
+    "</div></body></html>"
+)
+
+
 @app.get("/attachments/{aid}")
 def get_attachment(request: Request, aid: str, download: int = 0):
-    identity = get_identity(request)
+    try:
+        identity = get_identity(request)
+    except HTTPException:
+        if "text/html" in (request.headers.get("Accept") or ""):
+            return HTMLResponse(_ATT_LOGIN_HTML, status_code=401)
+        return err("unauthorized", "invalid or missing token", 401)
     if not re.fullmatch(r"[0-9a-f]{32}", aid):
         return err("bad_request", "invalid attachment id", 400)
     c = conn()
@@ -1238,8 +1409,8 @@ def get_attachment(request: Request, aid: str, download: int = 0):
 
 
 # ---------------- 门铃哨兵 ----------------
-# 计划任务每 3 分钟 poll 一次: 只返回 human/rikka 的新消息(agent 输出永不触发),
-# 停会词(仅 from=human 且逐字匹配)置 paused, 下一条 human/rikka 新消息自动恢复。
+# 计划任务定期 poll 一次: 只返回 TECH_HUB_SENTINEL_SOURCES (默认 human,rikka) 的新消息,
+# 停会词(仅 from=human 且逐字匹配 STOP_PHRASE)置 paused, 下一条源身份新消息自动恢复。
 @app.post("/sentinel/poll")
 def sentinel_poll(request: Request, body: dict):
     identity = get_identity(request)
@@ -1254,9 +1425,10 @@ def sentinel_poll(request: Request, body: dict):
     c.execute("INSERT OR IGNORE INTO sentinel(room, cursor, paused) VALUES(?, 0, 0)", (room,))
     row = c.execute("SELECT cursor, paused FROM sentinel WHERE room=?", (room,)).fetchone()
     cur, paused = row["cursor"], bool(row["paused"])
+    placeholders = ",".join("?" * len(SENTINEL_SOURCES))
     rows = c.execute(
-        "SELECT * FROM events WHERE room=? AND kind='chat' AND from_ IN ('human','rikka') AND seq>? ORDER BY seq",
-        (room, cur)).fetchall()
+        "SELECT * FROM events WHERE room=? AND kind='chat' AND from_ IN (%s) AND seq>? ORDER BY seq" % placeholders,
+        (room, *SENTINEL_SOURCES, cur)).fetchall()
     meeting_end = False
     for r in rows:
         if r["from_"] == "human" and (json.loads(r["payload"] or "{}").get("text") or "").strip() == STOP_PHRASE:
@@ -1526,7 +1698,7 @@ def sweep_once():
 
 TOKEN_HUMAN = next((t for t, i in TOKENS.items() if i == "human"), None)
 
-UI_HTML = """<!DOCTYPE html>
+_UI_HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -1549,22 +1721,40 @@ UI_HTML = """<!DOCTYPE html>
  .msg .at{display:inline-block;padding:1px 6px;border-radius:999px;background:#eef2ff;color:#4338ca;font-size:10px;line-height:16px}
  .msg .time{color:#9aa1ad;font-size:10px;white-space:nowrap}
  .msg .bubble{padding:9px 12px;border:1px solid transparent;border-radius:5px 15px 15px 15px;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;box-shadow:0 1px 2px rgba(15,23,42,.06)}
+ .msg-copy{min-height:36px;padding:5px 10px;border:1px solid #d7e0e8;border-radius:8px;background:transparent;color:#526374;font-size:12px;cursor:pointer}
+ .msg-copy:focus-visible{outline:2px solid #1a66cc;outline-offset:2px}
+ #action-feedback{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);z-index:120;max-width:85vw;padding:9px 14px;border-radius:9px;background:#243746;color:#fff;font-size:13px;pointer-events:none}
  .sender-human{flex-direction:row-reverse}
  .sender-human .msg-stack{align-items:flex-end}
  .sender-human .msg-meta{justify-content:flex-end}
-.sender-human .bubble{background:#fff0e6;border-color:#fed7bd;border-radius:15px 5px 15px 15px;color:#663115}
-.sender-human .avatar{background:#ea580c}
-.sender-rikka .bubble{background:#dceeff;border-color:#bddcff;color:#173b68}
-.sender-rikka .avatar{background:#2563eb}
+ .sender-human .bubble{background:#fff0e6;border-color:#fed7bd;border-radius:15px 5px 15px 15px;color:#663115}
+ .sender-human .avatar{background:#ea580c}
+ .sender-orbis .bubble,.sender-rikka .bubble{background:#dceeff;border-color:#bddcff;color:#173b68}
+ .sender-orbis .avatar,.sender-rikka .avatar{background:#2563eb}
  .sender-claude .bubble{background:#f3e8ff;border-color:#e4c8ff;color:#4c1d66}
  .sender-claude .avatar{background:#7e22ce}
  .sender-codex .bubble{background:#e0f7f4;border-color:#b8e8e2;color:#164e49}
  .sender-codex .avatar{background:#0f766e}
  .sender-dsh .bubble{background:#fff7d6;border-color:#f4df92;color:#5c4212}
  .sender-dsh .avatar{background:#b45309}
+ .sender-agy .bubble{background:#fce7f3;border-color:#f9a8d4;color:#831843}
+ .sender-agy .avatar{background:#db2777}
+ .sender-gemini .bubble{background:#e0f2fe;border-color:#bae6fd;color:#0c4a6e}
+ .sender-gemini .avatar{background:#0284c7}
+ .sender-grok .bubble{background:#f1f5f9;border-color:#cbd5e1;color:#1e293b}
+ .sender-grok .avatar{background:#334155}
  .sender-other .bubble{background:#fff;border-color:#e1e5eb;color:#374151}
  .sender-other .avatar{background:#64748b}
- .row{display:flex;gap:8px;margin-top:10px}
+ .atbar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px}
+ .atbtn{min-height:30px;padding:4px 10px;border:1px solid #d7e0e8;border-radius:999px;background:#f8fafc;color:#475569;font-size:12px;font-weight:600;cursor:pointer;line-height:1.2;user-select:none;-webkit-tap-highlight-color:transparent}
+ .atbtn.on{background:#e7f0ff;border-color:#93c5fd;color:#1d4ed8}
+ .atbtn.on[data-to-key='agy']{background:#fce7f3;border-color:#f9a8d4;color:#9d174d}
+ .atbtn.on[data-to-key='codex']{background:#e0f7f4;border-color:#99f6e4;color:#0f766e}
+ .atbtn.on[data-to-key='orbis'],.atbtn.on[data-to-key='rikka']{background:#dceeff;border-color:#93c5fd;color:#1d4ed8}
+ .atbtn.on[data-to-key='claude']{background:#f3e8ff;border-color:#d8b4fe;color:#6b21a8}
+ .atbtn.on[data-to-key='dsh']{background:#fff7d6;border-color:#fcd34d;color:#92400e}
+ .atbtn.on[data-to-key='gemini']{background:#e0f2fe;border-color:#7dd3fc;color:#0369a1}
+ .row{display:flex;gap:8px;margin-top:8px}
  input[type=text],input[type=password],textarea{flex:1;padding:9px 11px;border:1px solid #ccd0d5;border-radius:8px;font-size:14px;font-family:inherit}
  #inbox{flex:1;box-sizing:border-box;resize:none;min-height:38px;max-height:40vh;overflow-y:auto;line-height:1.5}
  button.act{background:#1a66cc;color:#fff;border:none;border-radius:8px;padding:9px 16px;font-size:14px;cursor:pointer}
@@ -1584,7 +1774,9 @@ UI_HTML = """<!DOCTYPE html>
   .tabs button{padding:7px 9px;font-size:13px}
   main{margin:8px auto;padding:0 6px}
   .card{padding:10px;margin-bottom:8px;border-radius:12px}
-  #msgs{min-height:420px;max-height:calc(100vh - 245px);padding:11px 9px}
+  #msgs{min-height:350px;max-height:calc(100vh - 305px);padding:11px 9px}
+  .atbar{gap:5px;margin-top:7px}
+  .atbtn{padding:4px 9px;font-size:12px}
   .msg{gap:7px;padding:5px 0}
   .msg .avatar{width:30px;height:30px;flex-basis:30px;font-size:11px}
   .msg .msg-stack{max-width:82%}
@@ -1637,6 +1829,8 @@ UI_HTML = """<!DOCTYPE html>
    <b>房间</b>
    <select id="roomsel" onchange="loadMsgs(true)"></select>
    <button class="act gray" style="padding:3px 10px;font-size:12px" onclick="jumpBottom()">↓ 回到最新</button>
+   <input type="text" id="searchbox" placeholder="关键词检索…" title="搜索消息内容或发送者，回车或点检索" style="padding:3px 8px;font-size:12px;width:170px;margin-left:10px" onkeydown="if(event.key==='Enter')doSearch()">
+   <button class="act gray" style="padding:3px 10px;font-size:12px;margin-left:4px" onclick="doSearch()">🔍 检索</button>
    <div id="foldbar" style="display:none;margin-top:8px;font-size:12px">
     <div id="foldcards"></div>
    </div>
@@ -1645,7 +1839,11 @@ UI_HTML = """<!DOCTYPE html>
     <button class="act gray" style="padding:2px 8px;font-size:12px;margin-left:8px" onclick="backToLatest()">返回最新</button>
    </div>
    <div id="pendbar" class="pendbar hidden"></div>
+   <div id="olderbar" style="display:none;text-align:center;margin:7px 0 2px">
+    <button class="act gray" style="padding:3px 12px;font-size:12px" onclick="loadOlder()">↑ 加载更早消息</button>
+   </div>
    <div id="msgs" aria-live="polite" aria-label="群聊消息"></div>
+   <div id="atbar" class="atbar" role="group" aria-label="快捷@成员"></div>
    <div class="row">
     <textarea id="inbox" rows="1" placeholder="发消息…"></textarea>
     <button class="act gray" id="attachbtn" style="padding:6px 12px;font-size:14px" title="发送图片/文件">📎</button>
@@ -1679,10 +1877,14 @@ UI_HTML = """<!DOCTYPE html>
  </div>
 </main>
 <script>
+const HUB_CONFIG = __TECH_HUB_CONFIG__;
 const H = {'X-Requested-With':'XMLHttpRequest'};
+let uiActionGeneration = 0;
+let attachmentPreviewGeneration = 0;
+let pollTimer = null;
 function uid(){ return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c=>{ const r=Math.random()*16|0; return (c==='x'?r:(r&0x3|0x8)).toString(16); }); }
 async function j(method, path, body){
-  const opt = {method, headers: H, credentials:'same-origin'};
+  const opt = {method, headers: Object.assign({}, H), credentials:'same-origin'};
   opt.headers['Idempotency-Key'] = uid();
   if (body !== undefined){ opt.headers['Content-Type']='application/json'; opt.body=JSON.stringify(body); }
   const r = await fetch(path, opt);
@@ -1692,7 +1894,12 @@ async function j(method, path, body){
   return data;
 }
 function showLogin(){ document.getElementById('login').classList.remove('hidden');
-  document.getElementById('topbar').classList.add('hidden'); document.getElementById('main').classList.add('hidden'); }
+  document.getElementById('topbar').classList.add('hidden'); document.getElementById('main').classList.add('hidden');
+  uiActionGeneration++; attachmentPreviewGeneration++; window._attdl = null;
+  for (const id of ['attview','copyview']){ const el=document.getElementById(id); if(el) el.style.display='none'; }
+  for (const id of ['attview-title','attview-body','attview-note']){ const el=document.getElementById(id); if(el) el.textContent=''; }
+  const area=document.getElementById('copyview-text'); if(area) area.value='';
+}
 function showMain(){ document.getElementById('login').classList.add('hidden');
   document.getElementById('topbar').classList.remove('hidden'); document.getElementById('main').classList.remove('hidden'); }
 async function doLogin(){
@@ -1705,16 +1912,25 @@ async function doLogout(){
   await fetch('/ui/logout', {method:'POST', headers:H, credentials:'same-origin'}).catch(()=>{});
   showLogin();
 }
-function esc(s){ const d=document.createElement('div'); d.textContent=s==null?'':String(s); return d.innerHTML; }
-const PEOPLE = {
+function esc(s){ const d=document.createElement('div'); d.textContent=s==null?'':String(s); return d.innerHTML.replaceAll('"','&quot;').replaceAll("'",'&#39;'); }
+const KNOWN_STYLES = new Set(['human','rikka','orbis','claude','codex','dsh','agy','gemini','grok']);
+const PEOPLE = HUB_CONFIG.people || {
   human:{label:'Human', avatar:'H'},
   rikka:{label:'Rikka', avatar:'R'},
-  claude:{label:'VS Claude', avatar:'C'},
+  claude:{label:'Claude', avatar:'C'},
   codex:{label:'Codex', avatar:'G'},
   dsh:{label:'DSH', avatar:'D'}
 };
-function person(id){ return PEOPLE[id] || {label:id || '未知', avatar:'?'}; }
-function senderClass(id){ return Object.prototype.hasOwnProperty.call(PEOPLE,id) ? id : 'other'; }
+function person(id){
+  if (id && Object.prototype.hasOwnProperty.call(PEOPLE, id)) return PEOPLE[id];
+  const low = (id || '').toLowerCase();
+  for (const k of Object.keys(PEOPLE)){ if (k.toLowerCase() === low) return PEOPLE[k]; }
+  return {label:id || '未知', avatar:(id && id[0] ? id[0].toUpperCase() : '?')};
+}
+function senderClass(id){
+  const low = (id || '').toLowerCase();
+  return KNOWN_STYLES.has(low) ? low : 'other';
+}
 function parseHubTime(s){
   if (!s) return null;
   // Hub timestamps are UTC. Older rows may omit an explicit offset, while
@@ -1733,9 +1949,21 @@ const cnDateTime = new Intl.DateTimeFormat('zh-CN', {
 });
 function tlocal(s){ const d=parseHubTime(s); return d ? cnTime.format(d) : (s||''); }
 function tcn(s){ const d=parseHubTime(s); return d ? cnDateTime.format(d).replaceAll('/','-') : (s||''); }
-let room='general', cur=0, loading=false, foldsList=[], foldsExpanded=false, viewSeg=null;
+let room='general', cur=0, oldestCur=0, foldFloor=0, hasOlder=false,
+    loading=false, foldsList=[], foldsExpanded=false, viewSeg=null,
+    segHasOlder=false, searchMode=null;
 async function boot(){
-  try { await j('GET','/ui/tasks'); showMain(); loadRooms(); loadFolds(); loadMsgs(true); setInterval(()=>{ loadMsgs(false).catch(()=>{}); loadTasks().catch(()=>{}); loadAps().catch(()=>{}); }, 4000); }
+  try {
+    await j('GET','/ui/tasks');
+    showMain();
+    initAtBar();
+    loadRooms();
+    loadFolds();
+    loadMsgs(true);
+    if (!pollTimer){
+      pollTimer = setInterval(()=>{ loadMsgs(false).catch(()=>{}); loadTasks().catch(()=>{}); loadAps().catch(()=>{}); }, 4000);
+    }
+  }
   catch(e){ showLogin(); }
 }
 async function loadRooms(){
@@ -1743,50 +1971,142 @@ async function loadRooms(){
   const sel = document.getElementById('roomsel'); sel.innerHTML='';
   for (const r of d.rooms){ const o=document.createElement('option'); o.value=r.room; o.textContent=r.room; sel.appendChild(o); }
 }
+function groupChatEvents(events){
+  // 相邻同 from 同 text 的事件折叠为一条(多收件人扇出/客户端重发), @徽标合并收件人
+  const groups = [];
+  for (const e of events){
+    const p = e.payload || {};
+    const att = p.attachment || null;
+    const g = groups[groups.length-1];
+    if (g && !att && !g.att && g.from === e.from && g.text === (p.text||'')){
+      if (e.to) g.tos.push(e.to); g.seq = e.seq; g.at = e.created_at;
+    } else {
+      groups.push({from:e.from, text:p.text||'', tos:e.to?[e.to]:[], firstSeq:e.seq, seq:e.seq, at:e.created_at, att:att});
+    }
+  }
+  return groups;
+}
+function messageNode(g){
+  const identity = person(g.from);
+  const div = document.createElement('div'); div.className='msg sender-'+senderClass(g.from);
+  div.dataset.from = g.from || 'unknown';
+  const targets = g.tos.map(t=>'<span class="at">@'+esc(person(t).label)+'</span>').join('');
+  const attBox = g.att ? '<div style="margin-top:6px">'+attHtml(g.att)+'</div>' : '';
+  div.innerHTML = '<div class="avatar" title="'+esc(identity.label)+'">'+esc(identity.avatar)+'</div>'+
+    '<div class="msg-stack"><div class="msg-meta"><span class="who">'+esc(identity.label)+'</span>'+targets+
+    '<span class="seq" style="color:#9ca3af;font-size:11px;margin-right:6px;user-select:text" title="消息序号">#'+g.seq+'</span><span class="time">'+tlocal(g.at)+'</span></div><div class="bubble">'+esc(g.text)+attBox+'</div></div>';
+  const copy = document.createElement('button');
+  copy.type = 'button'; copy.className = 'msg-copy';
+  copy.textContent = '复制正文';
+  copy.setAttribute('aria-label', '复制 '+identity.label+' 第 '+g.seq+' 条消息正文');
+  copy.onclick = ()=>copyPlainText(g.text || '', copy);
+  div.querySelector('.msg-stack').appendChild(copy);
+  return div;
+}
+let feedbackTimer;
+function actionFeedback(text){
+  let node = document.getElementById('action-feedback');
+  if (!node){
+    node = document.createElement('div'); node.id = 'action-feedback';
+    node.setAttribute('role','status'); node.setAttribute('aria-live','polite');
+    document.body.appendChild(node);
+  }
+  clearTimeout(feedbackTimer); node.textContent = text; node.hidden = false;
+  feedbackTimer = setTimeout(()=>{node.hidden = true;}, 4500);
+}
+function legacyCopy(text){
+  // LAN HTTP pages have no Clipboard API. Keep this synchronous in the click.
+  const active = document.activeElement;
+  const pos = active && typeof active.selectionStart === 'number'
+    ? [active.selectionStart, active.selectionEnd] : null;
+  const area = document.createElement('textarea');
+  area.value = text; area.readOnly = true;
+  area.style.cssText='position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;font-size:16px';
+  document.body.appendChild(area); area.focus({preventScroll:true}); area.select();
+  area.setSelectionRange(0, area.value.length);
+  let ok = false;
+  try { ok = document.execCommand('copy'); }
+  catch(e) { ok = false; }
+  finally {
+    area.remove();
+    if (active && active.isConnected){
+      active.focus({preventScroll:true});
+      if (pos) active.setSelectionRange(pos[0], pos[1]);
+    }
+  }
+  return ok;
+}
+async function copyPlainText(text, button){
+  if (!text){ actionFeedback('这条消息没有可复制的正文'); return; }
+  const generation = uiActionGeneration;
+  if (button){
+    if (!button.dataset.copyLabel) button.dataset.copyLabel = button.textContent;
+    clearTimeout(button._copyResetTimer);
+  }
+  let ok = false;
+  if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText){
+    try { await navigator.clipboard.writeText(text); ok = true; }
+    catch(e) { if (generation !== uiActionGeneration) return; ok = legacyCopy(text); }
+  } else { ok = legacyCopy(text); }
+  if (generation !== uiActionGeneration) return;
+  if (!ok){
+    // Never claim success when the browser refuses clipboard access.
+    const panel = document.getElementById('copyview');
+    const area = document.getElementById('copyview-text');
+    area.value = text; panel.style.display = 'flex';
+    area.focus({preventScroll:true}); area.select();
+    actionFeedback('浏览器未允许一键复制，请长按下方正文复制');
+    return;
+  }
+  actionFeedback('已复制正文');
+  if (button){
+    button.textContent = '已复制';
+    button._copyResetTimer = setTimeout(()=>{button.textContent = button.dataset.copyLabel;}, 1800);
+  }
+}
+function renderOlderControl(){
+  const on = viewSeg ? segHasOlder : (searchMode ? searchMode.hasMore : hasOlder);
+  document.getElementById('olderbar').style.display = on ? '' : 'none';
+}
 async function loadMsgs(reset){
+  if (searchMode){ if (reset) return loadSearchResults(true); return; }
   if (loading) return;
   loading = true;
   try {
-  if (reset) cur = 0;
+  if (reset){ cur = 0; oldestCur = 0; foldFloor = 0; hasOlder = false; segHasOlder = false; }
+  // 普通重载/“回到最新”直接取当前折叠点之后的最后 100 条，避免历史过长时正向逐页追赶。
+  const tailReset = reset && !viewSeg;
   const box = document.getElementById('msgs');
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
   if (reset) box.innerHTML='';
   let rounds = 0;
   while (true){
-    let q = '/rooms/'+room+'/messages?after='+cur+'&limit=50';
-    if (viewSeg) q += '&until='+viewSeg.until;
+    let q;
+    if (viewSeg && reset){
+      // 折叠段查看: 直接取该段最后 100 条(倒序再反转), 打开即见段尾, 可向上翻更早
+      q = '/rooms/'+room+'/messages?after='+viewSeg.after+'&until='+viewSeg.until+'&limit=100&tail=1';
+    } else {
+      q = '/rooms/'+room+'/messages?after='+cur+'&limit='+(tailReset ? 100 : 50);
+      if (tailReset) q += '&tail=1';
+      if (viewSeg) q += '&until='+viewSeg.until;
+    }
     const d = await j('GET', q);
     if (rounds === 0 && cur === 0){
       if (!viewSeg && d.fold && d.fold.fold_after_seq > 0){
         cur = d.fold.fold_after_seq;
+        foldFloor = d.fold.fold_after_seq;
       }
     }
-    // 相邻同 from 同 text 的事件折叠为一条(多收件人扇出/客户端重发), @徽标合并收件人
-    const groups = [];
-    for (const e of d.events){
-      const p = e.payload || {};
-      const att = p.attachment || null;
-      const g = groups[groups.length-1];
-      if (g && !att && !g.att && g.from === e.from && g.text === (p.text||'')){
-        if (e.to) g.tos.push(e.to); g.seq = e.seq; g.at = e.created_at;
-      } else {
-        groups.push({from:e.from, text:p.text||'', tos:e.to?[e.to]:[], seq:e.seq, at:e.created_at, att:att});
-      }
-    }
+    const groups = groupChatEvents(d.events);
+    if (groups.length && oldestCur === 0) oldestCur = groups[0].firstSeq;
     for (const g of groups){
       cur = Math.max(cur, g.seq);
-      const identity = person(g.from);
-      const div = document.createElement('div'); div.className='msg sender-'+senderClass(g.from);
-      div.dataset.from = g.from || 'unknown';
-      const targets = g.tos.map(t=>'<span class="at">@'+esc(person(t).label)+'</span>').join('');
-      const attBox = g.att ? '<div style="margin-top:6px">'+attHtml(g.att)+'</div>' : '';
-      div.innerHTML = '<div class="avatar" title="'+esc(identity.label)+'">'+esc(identity.avatar)+'</div>'+
-        '<div class="msg-stack"><div class="msg-meta"><span class="who">'+esc(identity.label)+'</span>'+targets+
-        '<span class="time">'+tlocal(g.at)+'</span></div><div class="bubble">'+esc(g.text)+attBox+'</div></div>';
-      box.appendChild(div);
+      box.appendChild(messageNode(g));
     }
     if (!viewSeg && groups.length) latestFrom = groups[groups.length-1].from;
-    if (!reset || d.events.length < 50 || ++rounds > 20) break;
+    if (viewSeg && reset){ segHasOlder = !!d.has_older; break; }
+    if (tailReset) hasOlder = !!d.has_older;
+    if (tailReset || !reset || d.events.length < 50 || ++rounds > 20) break;
   }
   if (reset){
     // 首次加载/切换地址: 立即 + requestAnimationFrame + 短延时 三次滚底, 等布局稳定后落位
@@ -1807,6 +2127,34 @@ async function loadMsgs(reset){
     sb.style.display = 'none';
   }
   if (!viewSeg) updateChatDot();
+  renderOlderControl();
+  } finally { loading = false; }
+}
+async function loadOlder(){
+  if (loading) return;
+  if (searchMode) return loadSearchResults(false);
+  const floor = viewSeg ? viewSeg.after : foldFloor;
+  const hasMore = viewSeg ? segHasOlder : hasOlder;
+  if (!hasMore || oldestCur <= floor + 1) return;
+  loading = true;
+  try {
+    const box = document.getElementById('msgs');
+    const oldHeight = box.scrollHeight;
+    const oldTop = box.scrollTop;
+    const q = '/rooms/'+room+'/messages?after='+floor+'&until='+(oldestCur-1)+'&limit=100&tail=1';
+    const d = await j('GET', q);
+    const groups = groupChatEvents(d.events);
+    if (!groups.length){ if (viewSeg) segHasOlder = false; else hasOlder = false; renderOlderControl(); return; }
+    const frag = document.createDocumentFragment();
+    for (const g of groups) frag.appendChild(messageNode(g));
+    box.prepend(frag);
+    oldestCur = groups[0].firstSeq;
+    if (viewSeg) segHasOlder = !!d.has_older; else hasOlder = !!d.has_older;
+    const previousBehavior = box.style.scrollBehavior;
+    box.style.scrollBehavior = 'auto';
+    box.scrollTop = oldTop + (box.scrollHeight - oldHeight);
+    requestAnimationFrame(()=>{ box.style.scrollBehavior = previousBehavior; });
+    renderOlderControl();
   } finally { loading = false; }
 }
 async function loadFolds(){
@@ -1850,25 +2198,152 @@ async function openFold(idx){
 }
 function backToLatest(){
   viewSeg = null;
+  searchMode = null;
+  document.getElementById('senderr').textContent = '';
   loadMsgs(true);
+}
+async function doSearch(){
+  const q = document.getElementById('searchbox').value.trim();
+  const err = document.getElementById('senderr');
+  if (!q || q.length > 100){ err.textContent = '关键词需 1-100 字'; return; }
+  err.textContent = '';
+  searchMode = {q: q, before: 0, hasMore: true};
+  viewSeg = null;
+  await loadSearchResults(true);
+}
+async function loadSearchResults(reset){
+  if (loading) return;
+  loading = true;
+  try {
+    const box = document.getElementById('msgs');
+    const oldHeight = box.scrollHeight;
+    const oldTop = box.scrollTop;
+    let q = '/rooms/'+room+'/search?q='+encodeURIComponent(searchMode.q)+'&limit=50';
+    if (!reset) q += '&before='+searchMode.before;
+    const d = await j('GET', q);
+    const groups = groupChatEvents(d.results || []);
+    if (reset){
+      box.innerHTML='';
+      if (!groups.length) box.innerHTML = '<div class="muted">没有找到「'+esc(searchMode.q)+'」相关消息</div>';
+    }
+    const frag = document.createDocumentFragment();
+    for (const g of groups) frag.appendChild(messageNode(g));
+    if (reset){
+      box.appendChild(frag);
+    } else {
+      box.prepend(frag);
+      const previousBehavior = box.style.scrollBehavior;
+      box.style.scrollBehavior = 'auto';
+      box.scrollTop = oldTop + (box.scrollHeight - oldHeight);
+      requestAnimationFrame(()=>{ box.style.scrollBehavior = previousBehavior; });
+    }
+    searchMode.before = d.next_before || 0;
+    searchMode.hasMore = !!d.has_more;
+    const sb = document.getElementById('segbar');
+    const st = document.getElementById('segtext');
+    sb.style.display = '';
+    st.textContent = '搜索结果：「'+searchMode.q+'」本页 '+groups.length+' 条'+(searchMode.hasMore ? '，可向上加载更早' : '，已到底');
+    if (reset){
+      const snap = ()=> box.scrollTop = box.scrollHeight;
+      snap();
+      requestAnimationFrame(snap);
+      setTimeout(snap, 120);
+    }
+    renderOlderControl();
+  } finally { loading = false; }
 }
 function jumpBottom(){
   backToLatest();
 }
 function attHtml(a){
   const url = '/attachments/'+a.id;
-  if (a.kind === 'image'){
-    return '<a href="'+url+'" target="_blank"><img src="'+url+'" alt="'+esc(a.filename)+'" style="max-width:240px;max-height:240px;border-radius:8px;display:block"></a>';
-  }
   const kb = a.size > 1024 ? Math.round(a.size/1024) + ' KB' : a.size + ' B';
-  return '<a href="'+url+'?download=1" style="display:inline-flex;gap:8px;align-items:center;padding:6px 10px;background:#fff;border:1px solid #e2e8f0;border-radius:8px;text-decoration:none;color:#1e293b;font-size:13px">📄 '+esc(a.filename)+' <span style="color:#94a3b8">'+kb+'</span></a>';
+  if (a.kind === 'image'){
+    return '<a href="'+url+'" target="_blank" data-att="'+a.id+'" data-kind="image" data-name="'+esc(a.filename)+'"><img src="'+url+'" alt="'+esc(a.filename)+'" style="max-width:240px;max-height:240px;border-radius:8px;display:block"></a>';
+  }
+  return '<a href="'+url+'?download=1" data-att="'+a.id+'" data-kind="file" data-name="'+esc(a.filename)+'" data-ctype="'+esc(a.content_type||'')+'" style="display:inline-flex;gap:8px;align-items:center;padding:6px 10px;background:#fff;border:1px solid #e2e8f0;border-radius:8px;text-decoration:none;color:#1e293b;font-size:13px">📄 '+esc(a.filename)+' <span style="color:#94a3b8">'+kb+'</span></a>';
+}
+async function attBlob(id, download){
+  try {
+    const r = await fetch('/attachments/'+id+(download?'?download=1':''), {credentials:'same-origin'});
+    if (r.status === 401){ showLogin(); return null; }
+    if (!r.ok){ alert('下载失败: HTTP ' + r.status); return null; }
+    const blob = await r.blob();
+    const cd = (r.headers.get('Content-Disposition')||'');
+    const tag = "filename*=UTF-8''";
+    const i = cd.indexOf(tag);
+    const name = i >= 0 ? decodeURIComponent(cd.slice(i + tag.length).split(';')[0]) : 'download';
+    return {blob: blob, name: name, id:id, ctype: r.headers.get('Content-Type')||''};
+  }catch(e){ alert('下载失败: ' + (e.message||e)); return null; }
+}
+function attDownload(id, name){
+  if (!/^[0-9a-f]{32}$/.test(id || '')){ actionFeedback('附件编号无效'); return; }
+  if (navigator.userAgent.includes('TechHubAndroid/') && !navigator.userAgent.includes('TechHubDownload/1')){
+    alert('当前 TechHub App 版本尚不支持保存附件，请安装新版后重试。文字附件仍可预览并复制正文；也可在浏览器登录群聊后下载。');
+    return;
+  }
+  // A real same-origin URL lets Android's trusted DownloadListener handle it.
+  // Cookies remain on this origin; no token is placed in the URL or JS bridge.
+  const a = document.createElement('a');
+  a.href = '/attachments/'+id+'?download=1'; a.download = name || 'download';
+  document.body.appendChild(a); a.click();
+  setTimeout(()=>a.remove(), 1000);
+  actionFeedback(navigator.userAgent.includes('TechHubDownload/1')
+    ? '已请求保存，请在系统窗口选择位置' : '已发起下载，请查看浏览器下载列表');
+}
+const ATT_TEXT_EXTS = ['txt','md','csv','json','log','py','js','ts','html','xml','yml','yaml','sh','ini','conf','sql'];
+function attIsText(name, ctype){
+  if (ctype && (ctype.indexOf('text/') === 0 || ctype === 'application/json')) return true;
+  const ext = (name.split('.').pop() || '').toLowerCase();
+  return ATT_TEXT_EXTS.indexOf(ext) >= 0;
+}
+async function attOpen(id, name, ctype){
+  const generation = ++attachmentPreviewGeneration;
+  if (!attIsText(name, ctype)){ attDownload(id, name); return; }
+  const got = await attBlob(id, false);
+  if (!got || generation !== attachmentPreviewGeneration) return;
+  const text = await got.blob.text();
+  if (generation !== attachmentPreviewGeneration) return;
+  document.getElementById('attview-title').textContent = name;
+  document.getElementById('attview-body').textContent = text.slice(0, 2000000);
+  document.getElementById('attview').style.display = 'flex';
+  window._attdl = {id:got.id, name:got.name, text:text};
+  document.getElementById('attview-copy').textContent = '复制全文';
+  document.getElementById('attview-note').textContent = text.length > 2000000
+    ? '预览仅显示前 200 万字符；复制全文和下载仍包含完整文件。' : '';
+}
+document.addEventListener('click', function(ev){
+  if (!ev.target || !ev.target.closest) return;
+  const t = ev.target.closest('a[data-att]');
+  if (t){
+    ev.preventDefault();
+    const id = t.getAttribute('data-att');
+    if (t.getAttribute('data-kind') === 'image'){ attDownload(id, t.getAttribute('data-name')); return; }
+    attOpen(id, t.getAttribute('data-name') || '', t.getAttribute('data-ctype') || '');
+    return;
+  }
+  if (ev.target.closest('#attview-close') || ev.target.id === 'attview'){
+    attachmentPreviewGeneration++;
+    document.getElementById('attview').style.display='none'; window._attdl=null; return;
+  }
+  if (ev.target.closest('#attview-dl')){ if (window._attdl) attDownload(window._attdl.id, window._attdl.name); return; }
+  if (ev.target.closest('#attview-copy')){ if (window._attdl) copyPlainText(window._attdl.text, document.getElementById('attview-copy')); return; }
+  if (ev.target.closest('#copyview-close') || ev.target.id === 'copyview'){
+    document.getElementById('copyview').style.display='none'; document.getElementById('copyview-text').value=''; return;
+  }
+});
+function formatLimitMb(bytes){
+  const mb = bytes / (1024 * 1024);
+  return Number.isInteger(mb) ? (mb + 'MB') : (mb.toFixed(1) + 'MB');
 }
 async function sendFile(f){
   const err = document.getElementById('senderr');
   err.textContent = '';
   const text = document.getElementById('inbox').value.trim();
-  if (f.size > 30*1024*1024){ err.textContent = '文件超过 30MB 上限'; return; }
-  if (f.type && f.type.startsWith('image/') && f.size > 10*1024*1024){ err.textContent = '图片超过 10MB 上限'; return; }
+  const maxFile = HUB_CONFIG.max_file_bytes || (150 * 1024 * 1024);
+  const maxImg = HUB_CONFIG.max_image_bytes || (10 * 1024 * 1024);
+  if (f.size > maxFile){ err.textContent = '文件超过 ' + formatLimitMb(maxFile) + ' 上限'; return; }
+  if (f.type && f.type.startsWith('image/') && f.size > maxImg){ err.textContent = '图片超过 ' + formatLimitMb(maxImg) + ' 上限'; return; }
   try {
     const q = '/rooms/'+room+'/attachments?filename='+encodeURIComponent(f.name)+'&text='+encodeURIComponent(text.slice(0,2000));
     const r = await fetch(q, {method:'POST', headers:{'X-Requested-With':'XMLHttpRequest','Idempotency-Key':uid()}, credentials:'same-origin', body:f});
@@ -1881,14 +2356,70 @@ async function sendFile(f){
 }
 document.getElementById('attachbtn').onclick = ()=> document.getElementById('filein').click();
 document.getElementById('filein').addEventListener('change', (e)=>{ const f = e.target.files[0]; e.target.value=''; if (f) sendFile(f); });
+const AT_TARGETS = Array.isArray(HUB_CONFIG.at_targets) ? HUB_CONFIG.at_targets : [];
+let selectedAt = new Set();
+function escapeRegex(s){ return String(s).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&'); }
+function hasAtMention(text, id){
+  const label = person(id).label;
+  const terms = [id];
+  if (label && label.toLowerCase() !== id.toLowerCase()) terms.push(label);
+  for (const term of terms){
+    const re = new RegExp('(?:^|[^A-Za-z0-9._%+-])@' + escapeRegex(term) + '(?![A-Za-z0-9_-])', 'i');
+    if (re.test(text)) return true;
+  }
+  return false;
+}
+function initAtBar(){
+  const bar = document.getElementById('atbar');
+  if (!bar) return;
+  bar.innerHTML = '';
+  if (!AT_TARGETS.length){ bar.style.display = 'none'; return; }
+  bar.style.display = '';
+  for (const id of AT_TARGETS){
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'atbtn';
+    btn.dataset.to = id;
+    btn.dataset.toKey = id.toLowerCase();
+    btn.textContent = '@' + person(id).label;
+    btn.setAttribute('aria-pressed', 'false');
+    btn.onclick = ()=>toggleAt(id);
+    bar.appendChild(btn);
+  }
+  renderAtBar();
+}
+function renderAtBar(){
+  document.querySelectorAll('#atbar .atbtn').forEach(b=>{
+    const on = selectedAt.has(b.dataset.to);
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  const box = document.getElementById('inbox');
+  if (box){
+    const chosen = AT_TARGETS.filter(id=>selectedAt.has(id));
+    box.placeholder = chosen.length ? ('发给 ' + chosen.map(id=>'@' + person(id).label).join(' ') + ' …') : '发消息…';
+  }
+}
+function toggleAt(id){
+  if (selectedAt.has(id)) selectedAt.delete(id); else selectedAt.add(id);
+  renderAtBar();
+  const box = document.getElementById('inbox');
+  if (box) box.focus();
+}
 async function sendMsg(){
-  const t = document.getElementById('inbox').value.trim();
+  let t = document.getElementById('inbox').value.trim();
   if (!t) return;
+  const chosen = AT_TARGETS.filter(id=>selectedAt.has(id));
+  const missing = chosen.filter(id=>!hasAtMention(t, id)).map(id=>'@' + id);
+  if (missing.length) t = missing.join(' ') + ' ' + t;
+  const body = chosen.length ? {text:t, to:chosen} : {text:t};
   const err = document.getElementById('senderr');
   err.textContent = '';
   try {
-    await j('POST','/rooms/'+room+'/messages',{text:t});
+    await j('POST','/rooms/'+room+'/messages',body);
     document.getElementById('inbox').value='';
+    selectedAt.clear();
+    renderAtBar();
     fitInbox();
     // Sending adds exactly one new event. Append it instead of rebuilding the
     // whole timeline, otherwise the browser visibly paints from top to bottom.
@@ -2007,7 +2538,13 @@ function sw(t){
   for (const x of ['chat','prog']) document.getElementById('tab-'+x).classList.toggle('on', t===x);
   if (t==='prog'){ progDirty = false; updateProgDot(); loadTasks().catch(()=>{}); loadAps().catch(()=>{}); }
 }
-document.getElementById('roomsel').onchange = ()=>{ room = document.getElementById('roomsel').value; loadFolds(); loadMsgs(true); };
+document.getElementById('roomsel').onchange = ()=>{ room = document.getElementById('roomsel').value; viewSeg = null; searchMode = null; loadFolds(); loadMsgs(true); };
+document.getElementById('msgs').addEventListener('scroll', e=>{
+  if (e.currentTarget.scrollTop < 24 && !loading){
+    const canLoad = viewSeg ? segHasOlder : (searchMode ? searchMode.hasMore : hasOlder);
+    if (canLoad) loadOlder().catch(()=>{});
+  }
+});
 document.getElementById('inbox').addEventListener('keydown', e=>{ if(e.key==='Enter' && !e.shiftKey && !e.isComposing){ e.preventDefault(); sendMsg(); } });
 // Auto-fit the human input, WeChat style: width is always the full row;
 // only the height grows with the line count, up to half the chat card,
@@ -2023,8 +2560,32 @@ inboxEl.addEventListener('input', fitInbox);
 window.addEventListener('resize', fitInbox);
 boot();
 </script>
+<div id="attview" style="display:none;position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:99;align-items:flex-start;justify-content:center;padding:24px 12px">
+  <div style="background:#fff;border-radius:12px;max-width:720px;width:100%;max-height:86vh;display:flex;flex-direction:column;overflow:hidden">
+    <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid #e2e8f0">
+      <div id="attview-title" style="flex:1;font-weight:600;font-size:14px;color:#1e293b;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></div>
+      <button id="attview-copy" class="msg-copy">复制全文</button>
+      <button id="attview-dl" style="padding:6px 12px;border:1px solid #cbd5e1;background:#fff;border-radius:8px;font-size:13px">下载</button>
+      <button id="attview-close" style="padding:6px 12px;border:1px solid #cbd5e1;background:#fff;border-radius:8px;font-size:13px">关闭</button>
+    </div>
+    <div id="attview-note" style="font-size:12px;color:#64748b;padding:0 14px"></div>
+    <pre id="attview-body" style="flex:1;overflow:auto;margin:0;padding:14px;font-size:13px;line-height:1.6;white-space:pre-wrap;word-break:break-all;color:#334155"></pre>
+  </div>
+</div>
+<div id="copyview" style="display:none;position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:110;align-items:center;justify-content:center;padding:16px">
+  <div role="dialog" aria-modal="true" aria-label="手动复制正文" style="background:#fff;padding:16px;border-radius:12px;width:min(640px,100%);display:flex;flex-direction:column;gap:10px">
+    <div>一键复制未获允许，请长按正文选择复制</div>
+    <textarea id="copyview-text" readonly aria-label="完整正文" style="height:45vh;min-height:180px;font-size:16px"></textarea>
+    <button id="copyview-close" class="msg-copy">关闭</button>
+  </div>
+</div>
 </body>
 </html>"""
+
+UI_HTML = _UI_HTML_TEMPLATE.replace(
+    "__TECH_HUB_CONFIG__",
+    json.dumps(build_ui_config(), ensure_ascii=False).replace("<", "\\u003c"),
+)
 
 
 if __name__ == "__main__":

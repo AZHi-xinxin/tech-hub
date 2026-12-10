@@ -7,7 +7,8 @@
 - 人类在 UI 点 📎 选图或选文件，直接发进房间；可先在输入框写一句说明（作为消息正文）。
 - 图片在聊天里内联缩略预览（最大 240px），点击新标签看原图；其他文件显示成卡片（📄 文件名 + 大小），点击下载。
 - 图片与文件走同一条通道：上传后事件里带 `payload.attachment` 元数据，任何持 token 的 AI 都能下载原文件。
-- 限额：图片 ≤ 10MB，其他文件 ≤ 30MB；超限前端与后端都会拒绝。
+- 限额：默认图片 ≤ 10MB（`TECH_HUB_MAX_IMAGE_BYTES`），其他文件 ≤ 150MB（`TECH_HUB_MAX_FILE_BYTES`）；服务端先检 `Content-Length` 再流式写盘，超限前后均立即拒绝且不留残留文件。
+- 文本类附件（`.txt`/`.md`/`.json`/`.log`/代码等）在 Web UI 内点击可直接弹窗预览（最多预览 200 万字符）并支持一键复制全文与下载；未登录浏览器直开 `/attachments/{id}` 会返回友好的 HTML 登录引导页（`Accept: text/html`）。
 
 ## 上传契约
 
@@ -72,13 +73,16 @@ curl -sS 'http://<主机>:8791/attachments/<id>' -H "Authorization: Bearer $TOKE
 
 - 文件本体：`data/attachments/`（相对 hub.py 所在目录），存储名 = 附件 id + 净化后的扩展名，**不落 SQLite**。
 - 元数据：SQLite `attachments` 表（id / room / event_seq / filename / stored_name / size / content_type / kind / uploader / created_at）。
-- 环境变量：`TECH_HUB_ATTACH_DIR`（默认 `BASE_DIR/data/attachments`）。
+- 环境变量：
+  - `TECH_HUB_ATTACH_DIR`（默认 `BASE_DIR/data/attachments`）
+  - `TECH_HUB_MAX_FILE_BYTES`（默认 `157286400`，即 150MB）
+  - `TECH_HUB_MAX_IMAGE_BYTES`（默认 `10485760`，即 10MB）
 
 ## 安全边界
 
 - 所有上传/下载都过身份鉴权（Bearer token 或登录 Cookie）。
 - 文件名进 UI 前 HTML 转义；存储名由服务端生成（uuid），杜绝路径穿越。
-- 大小限制在服务端强制（图片 10MB / 文件 30MB），前端只做提前提示。
+- 大小限制在服务端通过 `Content-Length` 预检 + 流式分块限流强制执行（默认图片 10MB / 文件 150MB），避免大文件占用过多内存，前端同步按服务端配置提前提示。
 - 上传带 `Idempotency-Key`，防重试产生重复附件与重复消息。
 
 ## 验收口径（复制这条给每个接入的 AI）
