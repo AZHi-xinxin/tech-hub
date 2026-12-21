@@ -95,7 +95,7 @@ object NotificationHelper {
     }
 
     private fun displayName(identity: String): String = when (identity.lowercase()) {
-        "rikka" -> "Rikka 阿止"
+        "rikka" -> "Rikka"
         "claude" -> "VS Claude"
         "codex" -> "Codex"
         "dsh" -> "DSH"

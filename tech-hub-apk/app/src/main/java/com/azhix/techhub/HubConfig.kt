@@ -133,6 +133,7 @@ object HubConfig {
         }
         require(!uri.host.isNullOrBlank()) { "Hub 地址缺少主机名或 IP" }
         require(uri.rawUserInfo == null) { "Hub 地址不能包含用户名或密码" }
+        require(uri.rawQuery == null && uri.rawFragment == null) { "请填写 Hub 的基础地址" }
         return value
     }
 

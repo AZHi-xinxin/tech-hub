@@ -1,0 +1,10 @@
+[Unit]
+Description=TechHub on-demand view-only desktop (private loopback)
+PartOf=graphical-session.target
+
+[Socket]
+ListenStream=127.0.0.1:17443
+Backlog=8
+
+[Install]
+WantedBy=graphical-session.target

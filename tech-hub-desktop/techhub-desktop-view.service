@@ -1,0 +1,13 @@
+[Unit]
+Description=TechHub temporary GNOME desktop view
+Requires=techhub-desktop-view.socket
+After=techhub-desktop-view.socket
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -IBu %h/.local/share/techhub-desktop/desktop_service.py
+TimeoutStopSec=7
+KillMode=mixed
+UMask=0077
+LimitCORE=0

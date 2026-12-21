@@ -7,11 +7,15 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -26,7 +30,10 @@ import android.widget.ProgressBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONObject
+import java.io.File
 import java.net.URI
+import java.util.UUID
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
@@ -39,6 +46,16 @@ class MainActivity : Activity() {
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     @Volatile private var failoverInProgress = false
     @Volatile private var authGeneration = 0L
+    private data class VoicePage(val base: String, val id: String = UUID.randomUUID().toString())
+    @Volatile private var voicePage: VoicePage? = null
+    private data class PendingDownload(val file: File, val name: String, val mime: String)
+    private var pendingDownload: PendingDownload? = null
+    private var downloadBusy = false
+
+    private val voiceLock = Any()
+    private var voiceRecorder: MediaRecorder? = null
+    private var voiceFile: File? = null
+    private var voiceStartElapsedMs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -50,6 +67,19 @@ class MainActivity : Activity() {
         homeAddressTab = findViewById(R.id.homeAddressTab)
         awayAddressTab = findViewById(R.id.awayAddressTab)
         configureWebView()
+        savedInstanceState?.getString("download_cache")?.let { basename ->
+            if (basename.matches(Regex("techhub-download-[0-9]+\\.tmp"))) {
+                val file = File(cacheDir, basename)
+                if (file.isFile && file.length() <= AttachmentDownload.MAX_BYTES) {
+                    pendingDownload = PendingDownload(
+                        file,
+                        AttachmentDownload.safeName(savedInstanceState.getString("download_name").orEmpty()),
+                        savedInstanceState.getString("download_mime") ?: "application/octet-stream",
+                    )
+                    downloadBusy = true
+                }
+            }
+        }
 
         autoAddressTab.setOnClickListener { selectAddressMode(AddressMode.AUTO) }
         homeAddressTab.setOnClickListener { selectAddressMode(AddressMode.HOME) }
@@ -80,6 +110,11 @@ class MainActivity : Activity() {
         NotificationHelper.clearUnread(this)
     }
 
+    override fun onPause() {
+        releaseVoiceRecorder(deleteFile = true)
+        super.onPause()
+    }
+
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -96,6 +131,40 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQUEST_SAVE_ATTACHMENT) {
+            val pending = pendingDownload
+            pendingDownload = null
+            val destination = data?.data
+            if (resultCode != RESULT_OK || destination == null || pending == null) {
+                pending?.file?.delete()
+                downloadBusy = false
+                Toast.makeText(this, "已取消保存附件", Toast.LENGTH_SHORT).show()
+                return
+            }
+            if (destination.scheme != "content") {
+                pending.file.delete()
+                downloadBusy = false
+                Toast.makeText(this, "文件保存位置无效，请重新选择", Toast.LENGTH_LONG).show()
+                return
+            }
+            thread(name = "techhub-save-attachment") {
+                val message = try {
+                    contentResolver.openOutputStream(destination, "w")?.use { output ->
+                        pending.file.inputStream().use { input -> input.copyTo(output) }
+                    } ?: throw java.io.IOException("无法打开保存位置")
+                    "附件已保存：${pending.name}"
+                } catch (_: Exception) {
+                    "保存失败，请检查空间或重新选择位置；所选位置可能留有未完成文件"
+                } finally {
+                    pending.file.delete()
+                }
+                runOnUiThread {
+                    downloadBusy = false
+                    Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+                }
+            }
+            return
+        }
         if (requestCode == REQUEST_FILE_CHOOSER) {
             val result = if (resultCode == RESULT_OK) {
                 WebChromeClient.FileChooserParams.parseResult(resultCode, data)
@@ -110,9 +179,20 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        releaseVoiceRecorder(deleteFile = true)
         fileChooserCallback?.onReceiveValue(null)
         fileChooserCallback = null
+        if (!isChangingConfigurations) pendingDownload?.file?.delete()
         super.onDestroy()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        pendingDownload?.let {
+            outState.putString("download_cache", it.file.name)
+            outState.putString("download_name", it.name)
+            outState.putString("download_mime", it.mime)
+        }
+        super.onSaveInstanceState(outState)
     }
 
     private fun configureWebView() {
@@ -123,10 +203,13 @@ class MainActivity : Activity() {
             databaseEnabled = true
             allowFileAccess = false
             allowContentAccess = false
+            mediaPlaybackRequiresUserGesture = false
             mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            userAgentString = "$userAgentString TechHubAndroid/0.2.1"
+            userAgentString = "$userAgentString TechHubAndroid/0.2.4 TechHubDownload/1 TechHubVoice/1"
         }
         WebView.setWebContentsDebuggingEnabled(false)
+        webView.addJavascriptInterface(VoiceBridge(), "TechHubRecorder")
+        webView.setDownloadListener { url, _, _, _, _ -> beginAttachmentDownload(url) }
         webView.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 pageProgress.progress = newProgress
@@ -165,10 +248,15 @@ class MainActivity : Activity() {
         }
         webView.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                voicePage = null
+                releaseVoiceRecorder(deleteFile = true)
                 statusText.setText(R.string.status_connecting)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
+                if (url == null || view?.url != url) return
+                val base = VoiceUpload.uiBase(url, HubConfig.candidateUrls(this@MainActivity)) ?: return
+                if (voicePage?.base != base) installVoiceBridge(base, url)
                 val mode = when (HubConfig.addressMode(this@MainActivity)) {
                     AddressMode.AUTO -> "自动"
                     AddressMode.HOME -> "固定"
@@ -180,6 +268,8 @@ class MainActivity : Activity() {
 
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                 if (request?.isForMainFrame != true) return
+                voicePage = null
+                releaseVoiceRecorder(deleteFile = true)
                 statusText.setText(R.string.status_offline)
                 if (HubConfig.addressMode(this@MainActivity) == AddressMode.AUTO && !failoverInProgress) {
                     authenticateAndLoad(force = true)
@@ -188,7 +278,12 @@ class MainActivity : Activity() {
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val uri = request?.url ?: return false
+                if (request.isForMainFrame && AttachmentDownload.isAllowed(uri.toString(), configuredHubBases())) {
+                    beginAttachmentDownload(uri.toString())
+                    return true
+                }
                 if (isHubUrl(uri)) return false
+                if (!request.isForMainFrame || !request.hasGesture() || uri.scheme !in listOf("https", "http")) return true
                 return runCatching {
                     startActivity(Intent(Intent.ACTION_VIEW, uri))
                     true
@@ -197,11 +292,217 @@ class MainActivity : Activity() {
         }
     }
 
+    // Android exposes a JavascriptInterface to every frame. Give only the verified
+    // top-level /ui document a fresh capability, invalidated at each navigation.
+    private fun installVoiceBridge(base: String, url: String) {
+        val page = VoicePage(base)
+        voicePage = page
+        webView.evaluateJavascript("""
+            (() => {
+                if (window !== window.top || location.href !== ${JSONObject.quote(url)}) return;
+                const id = "${page.id}", bridge = window.TechHubRecorder;
+                window.TechHubVoice = Object.freeze({
+                    isAvailable: () => bridge.isAvailable(id),
+                    start: () => bridge.start(id),
+                    cancel: () => bridge.cancel(id),
+                    stopAndSend: (room, to, reply) => bridge.stopAndSend(id, room, to, reply)
+                });
+            })();
+        """.trimIndent(), null)
+    }
+
+    private fun approvedPage(id: String): VoicePage? =
+        voicePage?.takeIf { it.id == id && it.base in HubConfig.candidateUrls(this) }
+
+    private fun releaseVoiceRecorder(deleteFile: Boolean) {
+        synchronized(voiceLock) {
+            val rec = voiceRecorder
+            voiceRecorder = null
+            if (rec != null) {
+                runCatching { rec.stop() }
+                runCatching { rec.reset() }
+                runCatching { rec.release() }
+            }
+            if (deleteFile) {
+                voiceFile?.delete()
+                voiceFile = null
+            }
+        }
+    }
+
+    private fun emitVoiceResultToJs(id: String, jsonStr: String) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed || approvedPage(id) == null) return@runOnUiThread
+            val quoted = JSONObject.quote(jsonStr)
+            webView.evaluateJavascript("window.__onTechHubVoiceDone && window.__onTechHubVoiceDone($quoted);", null)
+        }
+    }
+
+    private inner class VoiceBridge {
+        @JavascriptInterface
+        fun isAvailable(id: String): Boolean = approvedPage(id) != null
+
+        @JavascriptInterface
+        fun start(id: String): String {
+            if (approvedPage(id) == null) return "forbidden"
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                runOnUiThread {
+                    if (approvedPage(id) == null) return@runOnUiThread
+                    requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_RECORD_AUDIO)
+                }
+                return "permission_requested"
+            }
+            synchronized(voiceLock) {
+                if (approvedPage(id) == null) return "forbidden"
+                releaseVoiceRecorder(deleteFile = true)
+                return try {
+                    val out = File.createTempFile("techhub-voice-", ".m4a", cacheDir)
+                    val rec = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(this@MainActivity) else @Suppress("DEPRECATION") MediaRecorder()
+                    voiceRecorder = rec
+                    voiceFile = out
+                    rec.setAudioSource(MediaRecorder.AudioSource.MIC)
+                    rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                    rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                    rec.setAudioChannels(1)
+                    rec.setAudioSamplingRate(16_000)
+                    rec.setAudioEncodingBitRate(32_000)
+                    rec.setMaxDuration(120_000)
+                    rec.setOutputFile(out.absolutePath)
+                    rec.prepare()
+                    rec.start()
+                    voiceStartElapsedMs = SystemClock.elapsedRealtime()
+                    "ok"
+                } catch (_: Exception) {
+                    releaseVoiceRecorder(deleteFile = true)
+                    "recorder_error"
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun cancel(id: String): String {
+            if (approvedPage(id) == null) return "forbidden"
+            releaseVoiceRecorder(deleteFile = true)
+            return "cancelled"
+        }
+
+        @JavascriptInterface
+        fun stopAndSend(id: String, room: String, toCsv: String, replyTo: String) {
+            val page = approvedPage(id) ?: return
+            val recorded: File?
+            val durationMs: Long
+            synchronized(voiceLock) {
+                if (approvedPage(id) == null) return
+                val rec = voiceRecorder
+                voiceRecorder = null
+                recorded = voiceFile
+                voiceFile = null
+                durationMs = (SystemClock.elapsedRealtime() - voiceStartElapsedMs).coerceAtLeast(0L)
+                if (rec != null) {
+                    runCatching { rec.stop() }
+                    runCatching { rec.reset() }
+                    runCatching { rec.release() }
+                }
+            }
+            if (recorded == null || !recorded.isFile || recorded.length() <= 0L || durationMs < 400L) {
+                recorded?.delete()
+                emitVoiceResultToJs(id, JSONObject(mapOf("ok" to false, "error" to "说话时间太短啦")).toString())
+                return
+            }
+            val bases = configuredHubBases()
+            val activeBase = page.base
+            val cookie = CookieManager.getInstance().getCookie(activeBase).orEmpty()
+            thread(name = "techhub-voice-upload") {
+                try {
+                    val resJson = VoiceUpload.upload(
+                        baseUrl = activeBase,
+                        configuredBases = bases,
+                        cookie = cookie,
+                        room = room.ifBlank { "general" },
+                        file = recorded,
+                        durationMs = durationMs,
+                        toCsv = toCsv,
+                        replyTo = replyTo,
+                    )
+                    emitVoiceResultToJs(id, resJson)
+                } catch (e: Exception) {
+                    val msg = if (e is VoiceUpload.UserFacingException) e.message else "发送失败，请检查网络后重试"
+                    emitVoiceResultToJs(id, JSONObject(mapOf("ok" to false, "error" to (msg ?: "发送失败"))).toString())
+                } finally {
+                    recorded.delete()
+                }
+            }
+        }
+    }
+
+    private fun configuredHubBases(): List<String> =
+        listOf(HubConfig.homeUrl(this), HubConfig.awayUrl(this)).filter(String::isNotBlank)
+
+    private fun beginAttachmentDownload(url: String) {
+        if (downloadBusy) return
+        val bases = configuredHubBases()
+        if (!AttachmentDownload.isAllowed(url, bases)) {
+            Toast.makeText(this, "仅支持下载当前 Hub 的附件；请刷新群聊后重试", Toast.LENGTH_LONG).show()
+            return
+        }
+        val cookie = AttachmentDownload.sessionCookie(CookieManager.getInstance().getCookie(url).orEmpty())
+        if (cookie == null) {
+            Toast.makeText(this, "登录已失效，请刷新群聊后重试", Toast.LENGTH_LONG).show()
+            return
+        }
+        downloadBusy = true
+        Toast.makeText(this, "正在准备附件，完成后请选择保存位置", Toast.LENGTH_SHORT).show()
+        thread(name = "techhub-download-attachment") {
+            var temporary: File? = null
+            try {
+                temporary = File.createTempFile("techhub-download-", ".tmp", cacheDir)
+                val metadata = AttachmentDownload.fetch(url, bases, cookie, temporary)
+                val pending = PendingDownload(
+                    temporary,
+                    AttachmentDownload.headerName(metadata.contentDisposition)
+                        ?: AttachmentDownload.safeName(URLUtil.guessFileName(url, metadata.contentDisposition, metadata.mimeType)),
+                    metadata.mimeType,
+                )
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) {
+                        pending.file.delete()
+                        Toast.makeText(applicationContext, "页面已关闭，请重新点击附件下载", Toast.LENGTH_LONG).show()
+                        return@runOnUiThread
+                    }
+                    pendingDownload = pending
+                    try {
+                        startActivityForResult(
+                            Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = pending.mime
+                                putExtra(Intent.EXTRA_TITLE, pending.name)
+                            },
+                            REQUEST_SAVE_ATTACHMENT,
+                        )
+                    } catch (_: Exception) {
+                        pending.file.delete()
+                        pendingDownload = null
+                        downloadBusy = false
+                        Toast.makeText(this, "无法打开系统保存器，请检查文件应用", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (error: Exception) {
+                temporary?.delete()
+                runOnUiThread {
+                    downloadBusy = false
+                    val message = if (error is AttachmentDownload.UserFacingException) error.message
+                    else "下载失败，请检查网络后重试"
+                    Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
     private fun isHubUrl(uri: Uri): Boolean = HubConfig.candidateUrls(this).any { raw ->
         runCatching {
             val base = URI(raw)
-            uri.scheme in listOf("http", "https") &&
-                uri.host.equals(base.host, ignoreCase = true) &&
+            uri.scheme in listOf("http", "https") && uri.scheme == base.scheme &&
+                uri.userInfo == null && uri.host.equals(base.host, ignoreCase = true) &&
                 effectivePort(uri.scheme, uri.port) == effectivePort(base.scheme, base.port)
         }.getOrDefault(false)
     }
@@ -375,6 +676,7 @@ class MainActivity : Activity() {
         const val EXTRA_OPEN_CHAT = "open_chat"
         private const val REQUEST_NOTIFICATIONS = 7120
         private const val REQUEST_FILE_CHOOSER = 7121
+        private const val REQUEST_SAVE_ATTACHMENT = 7122
+        private const val REQUEST_RECORD_AUDIO = 7123
     }
 }
-

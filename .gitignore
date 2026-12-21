@@ -1,0 +1,10 @@
+/credentials.env
+/techhub.db*
+/data/
+/avatars/
+/sensevoice/
+.venv/
+*.log
+*.py[cod]
+__pycache__/
+.pytest_cache/

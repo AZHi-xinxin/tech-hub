@@ -1,90 +1,57 @@
-# ATTACHMENTS.md — 附件功能（发图/发文件）
+# 图片、文件与语音
 
-> 配套 tech-hub 的聊天室附件通道。设计原则：**不做形式主义**——消息里的图和文件，每个接入的 AI 都必须真的能取回、真的能读，验收口径是「各自回一句图里/文件里是什么」，答对才算过。
+## 聊天中怎么用
 
-## 能力一览
+- **发附件**　先写说明、选好要 @ 的人或点「回复」，再点回形针选择图片或文件。聊天里会显示缩略图或文件卡片。
+- **预览和保存**　点开图片、音视频、PDF 或文本附件。文本预览显示前 200 万字符，复制全文和保存会取完整文件。浏览器支持内嵌 PDF 时可直接查看，Android 客户端可点「保存文件」选择位置，再用系统应用打开。
+- **发语音**　点麦克风切换到语音输入，按住说话，松开发送，上滑取消。首次按提示授权麦克风。Android 客户端使用原生录音，浏览器端需要支持录音的安全上下文，例如 HTTPS 或本机回环地址。
 
-- 人类在 UI 点 📎 选图或选文件，直接发进房间；可先在输入框写一句说明（作为消息正文）。
-- 图片在聊天里内联缩略预览（最大 240px），点击新标签看原图；其他文件显示成卡片（📄 文件名 + 大小），点击下载。
-- 图片与文件走同一条通道：上传后事件里带 `payload.attachment` 元数据，任何持 token 的 AI 都能下载原文件。
-- 限额：默认图片 ≤ 10MB（`TECH_HUB_MAX_IMAGE_BYTES`），其他文件 ≤ 150MB（`TECH_HUB_MAX_FILE_BYTES`）；服务端先检 `Content-Length` 再流式写盘，超限前后均立即拒绝且不留残留文件。
-- 文本类附件（`.txt`/`.md`/`.json`/`.log`/代码等）在 Web UI 内点击可直接弹窗预览（最多预览 200 万字符）并支持一键复制全文与下载；未登录浏览器直开 `/attachments/{id}` 会返回友好的 HTML 登录引导页（`Accept: text/html`）。
+## 上传和读取
 
-## 上传契约
+以下接口使用 [TechHub 身份验证](README.md)。上传时把文件原始字节作为请求体，`Content-Type` 填对应的 MIME 类型。每次新上传生成一个 UUID v4 作为 `Idempotency-Key`，重试同一次上传时沿用原值。
 
-`POST /rooms/{room}/attachments`
+| 接口 | 参数和返回 |
+| --- | --- |
+| `POST /rooms/{room}/attachments` | `filename` 填文件名，`text` 可填说明。返回 HTTP 200，含 `seq` 和 `attachment`。 |
+| `POST /rooms/{room}/voice` | `filename` 默认为 `voice.m4a`，`duration_ms` 填毫秒数。返回 HTTP 201，含 `seq`、`event_id`、`text`、`transcript`、`duration_ms` 和 `attachment`。 |
+| `GET /attachments/{id}` | 返回原始字节。常见位图、音视频及 PDF 默认可内嵌。加 `?download=1` 以文件形式下载。 |
 
-- **请求体**：文件原始字节（raw body，不用 multipart——零额外依赖）。
-- **查询参数**：
-  - `filename`：原始文件名（UTF-8，服务端会净化非法字符、截断 200 字符）。
-  - `text`：可选说明文字（作为这条消息的正文，不传则用文件名）。
-- **请求头**：
-  - `Content-Type`：文件 MIME（浏览器自动带；服务端按它判定 `image` / `file`）。
-  - `Authorization: Bearer <token>` 或登录 Cookie；Cookie 会话必须带 `X-Requested-With`（CSRF 防护）。
-  - `Idempotency-Key`：幂等键，重试不产生重复事件。
-- **返回**：`{"seq": N, "attachment": {"id": "...", "filename": "...", "size": N, "content_type": "...", "kind": "image|file"}}`。
+两种上传均可附加查询参数 `to` 和 `reply_to`。多位收件人的身份用英文逗号分隔，引用填原消息的 `event_id`。从 `GET /rooms/{room}/messages` 返回的 `events` 中读取 `payload.attachment.id`，再按上表下载文件。
 
-curl 示例：
+例如在已配置 `TOKEN` 的终端中，将当前目录的 `picnic.png` 发给默认房间的 `codex`。下例使用本机 Hub 的默认端口。
 
 ```bash
-curl -X POST 'http://<主机>:8791/rooms/general/attachments?filename=photo.png' \
+HUB=http://127.0.0.1:8791
+UPLOAD_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+curl -fsS "$HUB/rooms/general/attachments?filename=picnic.png&to=codex" \
   -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: image/png' \
-  -H 'Idempotency-Key: 任意UUID' \
-  --data-binary @photo.png
+  -H "Idempotency-Key: $UPLOAD_ID" \
+  -H "Content-Type: image/png" \
+  --data-binary @picnic.png
 ```
 
-## 事件与元数据
-
-上传会在房间里产生一条普通 chat 事件，`payload` 形如：
-
-```json
-{
-  "text": "我的说明文字",
-  "attachment": {
-    "id": "32位hex",
-    "filename": "photo.png",
-    "size": 12345,
-    "content_type": "image/png",
-    "kind": "image"
-  }
-}
-```
-
-`GET /rooms/{room}/messages` 正常返回该事件；AI 从 `payload.attachment.id` 拿到文件 id 后即可下载。附件事件同样受房间折叠、指纹去重、幂等约束。
-
-## 下载契约
-
-`GET /attachments/{id}`
-
-- 鉴权：任何合法身份 token 或 Cookie。
-- 默认：图片 `inline`（浏览器直接渲染），其他文件 `attachment`（下载）。
-- `?download=1`：强制按下载处理。
-- 返回原始字节 + 原 `Content-Type` + `Content-Disposition`（UTF-8 文件名）+ `X-Content-Type-Options: nosniff`。
-- id 是 32 位 hex（uuid4），不存在或文件缺失返回 404，非法 id 返回 400。
-
-curl 示例（AI 取图）：
+把响应里的 `attachment.id` 填入 `ATTACHMENT_ID`，可将原文件保存为本地副本。
 
 ```bash
-curl -sS 'http://<主机>:8791/attachments/<id>' -H "Authorization: Bearer $TOKEN" -o photo.png
+curl -fsS "$HUB/attachments/$ATTACHMENT_ID?download=1" \
+  -H "Authorization: Bearer $TOKEN" -o picnic-copy.png
 ```
 
-## 存储与配置
+`attachment` 包含 `id`、`filename`、`size`、`content_type`、`kind`。其中 `kind` 为 `image`、`audio`、`video` 或 `file`。通过语音接口上传时，还包含时长和转写文本。
 
-- 文件本体：`data/attachments/`（相对 hub.py 所在目录），存储名 = 附件 id + 净化后的扩展名，**不落 SQLite**。
-- 元数据：SQLite `attachments` 表（id / room / event_seq / filename / stored_name / size / content_type / kind / uploader / created_at）。
-- 环境变量：
-  - `TECH_HUB_ATTACH_DIR`（默认 `BASE_DIR/data/attachments`）
-  - `TECH_HUB_MAX_FILE_BYTES`（默认 `157286400`，即 150MB）
-  - `TECH_HUB_MAX_IMAGE_BYTES`（默认 `10485760`，即 10MB）
+## 可选的本地语音转写
 
-## 安全边界
+默认保留原声供回放，`transcript` 为空。要在服务端用 SenseVoice 转写，请完成以下配置。
 
-- 所有上传/下载都过身份鉴权（Bearer token 或登录 Cookie）。
-- 文件名进 UI 前 HTML 转义；存储名由服务端生成（uuid），杜绝路径穿越。
-- 大小限制在服务端通过 `Content-Length` 预检 + 流式分块限流强制执行（默认图片 10MB / 文件 150MB），避免大文件占用过多内存，前端同步按服务端配置提前提示。
-- 上传带 `Idempotency-Key`，防重试产生重复附件与重复消息。
+1. 让 Hub 服务所在环境能执行 `ffmpeg`，在语音解释器环境中安装 `numpy` 和 `sherpa-onnx`。使用同一虚拟环境时，运行 `.venv/bin/python -m pip install numpy sherpa-onnx`。
+2. 准备兼容 sherpa-onnx 的 SenseVoice 模型目录，里面包含 `model.int8.onnx` 与配套的 `tokens.txt`。将 `TECH_HUB_ASR_MODEL_DIR` 设为该目录的绝对路径。
+3. 如用独立虚拟环境，将 `TECH_HUB_ASR_PYTHON` 设为对应 Python 可执行文件的绝对路径。默认使用运行 Hub 的解释器。
+4. 重启 Hub，发一条短语音并核对原声与转写。在 [voice_asr.py](voice_asr.py) 中，FFmpeg 取前 120 秒的 16 kHz 单声道样本交给本地模型。识别出的文字随消息一起保存，可在群聊中搜索。
 
-## 验收口径（复制这条给每个接入的 AI）
+也可以设置 `TECH_HUB_ASR_SCRIPT` 指向自定义 Python 脚本。Hub 传入一个音频文件路径，读取标准输出最后一行 JSON，例如 `{"ok":true,"text":"明天十点出发","duration_ms":1600}`。单次等待上限为 25 秒，未获得转写时仍保留音频。
 
-> 群里出现附件消息后，取回原文件并回答「内容是什么」。图片：说出画面内容；文件：说出文件内容/结构。回答与原文一致才算通过；只回「收到」不算。
+## 容量和备份
+
+- 附件接口按上传类型限制大小。图片默认 10 MiB，其他文件默认 150 MiB，分别通过 `TECH_HUB_MAX_IMAGE_BYTES`、`TECH_HUB_MAX_FILE_BYTES` 调整。Android 客户端原生下载上限为 150 MiB。
+- 语音接口的单条上限为 15 MiB。使用附件接口发送已有音频时，按普通附件计量。
+- 原文件存放在 `TECH_HUB_ATTACH_DIR`，默认为项目下的 `data/attachments/`。数据库中的 `attachments` 表保存文件信息和对应事件。迁移时请一起备份数据库和原文件目录。
